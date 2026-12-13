@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: blade-dash-legends
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
