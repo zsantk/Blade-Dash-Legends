@@ -15,12 +15,16 @@
  *   /pix-admin   painel do Leo pra aprovar pedidos Pix
  *   /health      checagem de saúde pro Render
  *
- * O ranking fica num arquivo ranking.json ao lado do servidor. No plano
- * grátis do Render o disco é temporário: num redeploy/restart ele pode
- * resetar e o ranking começar do zero (o progresso de cada jogador fica
- * no celular dele, então ninguém perde boneco/moeda — só a tabela).
+ * Persistência: com UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+ * no ambiente, ranking semanal (com o prêmio) e pedidos Pix ficam no
+ * Upstash Redis (grátis, via REST) e sobrevivem a restart/redeploy do
+ * Render. Sem as variáveis, volta pro arquivo temporário ao lado do
+ * servidor (ranking.json / pix-orders.json), que no plano grátis pode
+ * resetar num redeploy — o progresso de cada jogador fica no celular
+ * dele, então ninguém perde boneco/moeda, só a tabela/pedidos.
  */
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -28,6 +32,122 @@ const zlib = require('zlib');
 
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = process.env.RANKING_FILE || path.join(__dirname, 'ranking.json');
+
+/* ---------- persistência externa: Upstash Redis (REST, sem dependência) ----------
+   Ligada só com as DUAS variáveis no ambiente. Falha de rede nunca
+   derruba o jogo: o estado segue na memória + arquivo local, e a
+   gravação no Redis tenta de novo na próxima mudança. Pra não apagar
+   dado bom com estado velho, só grava depois de carregar/mesclar o
+   que já estava no Redis (redisReady). */
+const REDIS_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const REDIS_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
+const redisOn = !!(REDIS_URL && REDIS_TOKEN);
+const REDIS_KEYS = { ranking: 'bladedash:ranking', pix: 'bladedash:pix-orders' };
+let redisReady = false;
+let redisLoadPromise = null;
+
+function redisCmd(args) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(REDIS_URL); } catch (e) { return reject(e); }
+    const body = JSON.stringify(args);
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.request({
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'http:' ? 80 : 443),
+      path: u.pathname === '/' ? '/' : u.pathname,
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + REDIS_TOKEN,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      },
+      timeout: 5000,
+    }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; if (data.length > 4 * 1024 * 1024) req.destroy(); });
+      res.on('end', () => {
+        let parsed;
+        try { parsed = JSON.parse(data); } catch (_) { return reject(new Error('resposta inválida do Redis')); }
+        if (res.statusCode >= 400 || parsed.error)
+          return reject(new Error('Redis ' + res.statusCode + ': ' + (parsed.error || 'erro')));
+        resolve(parsed.result);
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('Redis demorou demais')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+const redisSaveTimers = {};
+function redisSave(which, getValue) {
+  if (!redisOn) return;
+  clearTimeout(redisSaveTimers[which]);
+  redisSaveTimers[which] = setTimeout(async () => {
+    try {
+      if (!redisReady) await redisLoadState(); // mescla antes de gravar
+      if (!redisReady) return; // rede fora: tenta na próxima mudança
+      await redisCmd(['SET', REDIS_KEYS[which], JSON.stringify(getValue())]);
+    } catch (e) { console.error('redis: não consegui salvar ' + which, e.message); }
+  }, 250);
+}
+
+/* Mesclas: união por id, sem perder avanço de nenhum dos lados. */
+function mergeRanking(remote) {
+  const byId = new Map();
+  for (const e of remote) if (validStoredEntry(e)) byId.set(e.runId, e);
+  for (const e of ranking) {
+    const r = byId.get(e.runId);
+    if (r && r.prizeClaimedAt && !e.prizeClaimedAt) e.prizeClaimedAt = r.prizeClaimedAt;
+    byId.set(e.runId, e);
+  }
+  ranking = [...byId.values()].sort((a, b) => b.score - a.score).slice(0, 500);
+}
+function mergePixOrders(remote) {
+  const byId = new Map();
+  for (const o of remote) if (o && typeof o.id === 'string') byId.set(o.id, o);
+  for (const o of pixOrders) {
+    const r = byId.get(o.id);
+    if (r) { /* fica com o estado mais avançado dos dois lados */
+      if (r.status === 'approved') o.status = 'approved';
+      for (const f of ['approvedAt', 'claimedAt', 'deliveredAt', 'clientDeliveredAt'])
+        if (r[f] && (!o[f] || r[f] < o[f])) o[f] = r[f];
+    }
+    byId.set(o.id, o);
+  }
+  pixOrders = [...byId.values()]
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).slice(-1000);
+}
+
+function redisLoadState() {
+  if (!redisOn || redisReady) return Promise.resolve(redisReady);
+  if (redisLoadPromise) return redisLoadPromise;
+  redisLoadPromise = (async () => {
+    try {
+      const [rankRaw, pixRaw] = await Promise.all([
+        redisCmd(['GET', REDIS_KEYS.ranking]),
+        redisCmd(['GET', REDIS_KEYS.pix]),
+      ]);
+      const remoteRanking = rankRaw ? JSON.parse(rankRaw) : null;
+      const remotePix = pixRaw ? JSON.parse(pixRaw) : null;
+      if (Array.isArray(remoteRanking)) mergeRanking(remoteRanking);
+      if (Array.isArray(remotePix)) mergePixOrders(remotePix);
+      redisReady = true;
+      /* semeia/atualiza o Redis com o estado mesclado (cobre a
+         primeira vez, quando ele está vazio e o arquivo tinha dado) */
+      await Promise.all([
+        redisCmd(['SET', REDIS_KEYS.ranking, JSON.stringify(ranking)]),
+        redisCmd(['SET', REDIS_KEYS.pix, JSON.stringify(pixOrders)]),
+      ]);
+      console.log('persistência: Upstash Redis ligado (ranking + pedidos Pix permanentes)');
+    } catch (e) {
+      console.error('redis: não consegui carregar, sigo no arquivo local', e.message);
+    } finally { redisLoadPromise = null; }
+    return redisReady;
+  })();
+  return redisLoadPromise;
+}
 
 /* ---------- páginas embutidas (gzip + base64) ---------- */
 const GAME_GZ = Buffer.from(
@@ -4492,6 +4612,7 @@ function validStoredEntry(e) {
 }
 let saveTimer = null;
 function persistRanking() {
+  redisSave('ranking', () => ranking);
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try {
@@ -4680,8 +4801,11 @@ try {
   const raw = JSON.parse(fs.readFileSync(PIX_FILE, 'utf8'));
   if (Array.isArray(raw)) pixOrders = raw.filter((o) => o && typeof o.id === 'string').slice(-1000);
 } catch (_) { pixOrders = []; }
+/* carrega ranking + pedidos do Redis (se ligado) e mescla com o arquivo */
+redisLoadState();
 let pixSaveTimer = null;
 function persistPix() {
+  redisSave('pix', () => pixOrders);
   clearTimeout(pixSaveTimer);
   pixSaveTimer = setTimeout(() => {
     try {
